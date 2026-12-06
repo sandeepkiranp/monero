@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <array>
 #include <numeric>
+#include <sstream>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -287,6 +288,8 @@ struct options {
   const command_line::arg_descriptor<bool> offline = {"offline", tools::wallet2::tr("Do not connect to a daemon, nor use DNS"), false};
   const command_line::arg_descriptor<std::string> extra_entropy = {"extra-entropy", tools::wallet2::tr("File containing extra entropy to initialize the PRNG (any data, aim for 256 bits of entropy to be useful, which typically means more than 256 bits of data)")};
   const command_line::arg_descriptor<bool> allow_mismatched_daemon_version = {"allow-mismatched-daemon-version", tools::wallet2::tr("Allow communicating with a daemon that uses a different version"), false};
+  const command_line::arg_descriptor<std::string> cloak_dir = {"cloak-dir", tools::wallet2::tr("CloakChain: directory whose outbox/ holds hidden payloads to embed into outgoing transactions (keep it in plausibly deniable storage)"), ""};
+  const command_line::arg_descriptor<uint64_t> cloak_confirmations = {"cloak-confirmations", tools::wallet2::tr("CloakChain: confirmations every body carrier needs before the root is released"), 10};
 };
 
 void do_prepare_file_names(const std::string& file_path, std::string& keys_file, std::string& wallet_file, std::string &mms_file)
@@ -540,6 +543,9 @@ std::unique_ptr<tools::wallet2> make_basic(const boost::program_options::variabl
 
   if (command_line::has_arg(vm, opts.allow_mismatched_daemon_version))
     wallet->allow_mismatched_daemon_version(true);
+
+  if (!command_line::is_arg_defaulted(vm, opts.cloak_dir))
+    wallet->cloak_enable(command_line::get_arg(vm, opts.cloak_dir), command_line::get_arg(vm, opts.cloak_confirmations));
 
   try
   {
@@ -1405,6 +1411,8 @@ void wallet2::init_options(boost::program_options::options_description& desc_par
   command_line::add_arg(desc_params, opts.offline);
   command_line::add_arg(desc_params, opts.extra_entropy);
   command_line::add_arg(desc_params, opts.allow_mismatched_daemon_version);
+  command_line::add_arg(desc_params, opts.cloak_dir);
+  command_line::add_arg(desc_params, opts.cloak_confirmations);
 }
 
 std::pair<std::unique_ptr<wallet2>, tools::password_container> wallet2::make_from_json(const boost::program_options::variables_map& vm, bool unattended, const std::string& json_file, const std::function<boost::optional<tools::password_container>(const char *, bool)> &password_prompter)
@@ -8289,6 +8297,8 @@ void wallet2::commit_tx(pending_tx& ptx)
     m_additional_tx_keys[txid] = ptx.additional_tx_keys;
   }
 
+  cloak_on_commit(ptx, txid);
+
   LOG_PRINT_L2("transaction " << txid << " generated ok and sent to daemon, key_images: [" << ptx.key_images << "]");
 
   for(size_t idx: ptx.selected_transfers)
@@ -8317,6 +8327,201 @@ void wallet2::commit_tx(std::vector<pending_tx>& ptx_vector)
   {
     commit_tx(ptx);
   }
+}
+//----------------------------------------------------------------------------------------------------
+// CloakChain covert transport (DataHide, paper Appendix B)
+//----------------------------------------------------------------------------------------------------
+void wallet2::cloak_enable(const std::string &dir, uint64_t confirmations)
+{
+  m_cloak_store.reset(new cloakchain::job_store(dir));
+  m_cloak_confirmations = confirmations;
+  MINFO("CloakChain transport enabled, queue directory " << dir << ", root after " << confirmations << " confirmations");
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::cloak_body_failed(const cloakchain::job &j) const
+{
+  for (const cloakchain::key32 &id : j.body_txids)
+  {
+    crypto::hash txid;
+    memcpy(txid.data, id.data(), 32);
+    const auto it = m_unconfirmed_txs.find(txid);
+    if (it != m_unconfirmed_txs.end() && it->second.m_state == unconfirmed_transfer_details::failed)
+      return true;
+  }
+  return false;
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::cloak_body_confirmed(const cloakchain::job &j, std::string *why) const
+{
+  const uint64_t height = get_blockchain_current_height();
+  for (const cloakchain::key32 &id : j.body_txids)
+  {
+    crypto::hash txid;
+    memcpy(txid.data, id.data(), 32);
+    const auto it = m_confirmed_txs.find(txid);
+    if (it == m_confirmed_txs.end())
+    {
+      if (why)
+        *why = "body carrier " + epee::string_tools::pod_to_hex(txid) + " is not confirmed yet";
+      return false;
+    }
+    const uint64_t depth = height > it->second.m_block_height ? height - it->second.m_block_height : 0;
+    if (depth < m_cloak_confirmations)
+    {
+      if (why)
+        *why = "body carrier " + epee::string_tools::pod_to_hex(txid) + " has " + std::to_string(depth) + "/" + std::to_string(m_cloak_confirmations) + " confirmations";
+      return false;
+    }
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::cloak_begin_batch()
+{
+  m_cloak_batch_active = false;
+  m_cloak_cursor.reset();
+  if (!m_cloak_store || m_multisig || m_watch_only)
+    return;
+  try
+  {
+    cloakchain::job j;
+    if (!m_cloak_store->load(j))
+      return;
+    if (j.phase != cloakchain::job_phase::done && cloak_body_failed(j))
+    {
+      MWARNING("CloakChain: a body carrier of " << j.id << " failed; restarting it with a fresh key");
+      j.start();
+      m_cloak_store->save(j);
+    }
+    m_cloak_cursor = j;
+    m_cloak_batch_active = true;
+  }
+  catch (const std::exception &e)
+  {
+    MERROR("CloakChain: cannot load the queue: " << e.what());
+  }
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::cloak_end_batch()
+{
+  m_cloak_batch_active = false;
+  m_cloak_cursor.reset();
+}
+//----------------------------------------------------------------------------------------------------
+std::shared_ptr<cloakchain::carrier_embedder> wallet2::cloak_make_embedder()
+{
+  if (!m_cloak_batch_active || !m_cloak_cursor || m_multisig)
+    return nullptr;
+  hw::device &hwdev = m_account.get_device();
+  if (hwdev.get_type() != hw::device::device_type::SOFTWARE || hwdev.get_mode() != hw::device::TRANSACTION_CREATE_REAL)
+    return nullptr;
+  const cloakchain::job &j = *m_cloak_cursor;
+  if (j.phase == cloakchain::job_phase::done)
+    return nullptr;
+  if (j.phase == cloakchain::job_phase::root)
+  {
+    std::string why;
+    if (!cloak_body_confirmed(j, &why))
+    {
+      MINFO("CloakChain: holding the root of " << j.id << ": " << why);
+      return nullptr;
+    }
+  }
+  try
+  {
+    return std::make_shared<cloakchain::carrier_embedder>(j);
+  }
+  catch (const std::exception &e)
+  {
+    MERROR("CloakChain: cannot prepare a carrier: " << e.what());
+    return nullptr;
+  }
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::cloak_on_commit(const pending_tx &ptx, const crypto::hash &txid)
+{
+  if (!m_cloak_store)
+    return;
+  cloakchain::placement p = ptx.cloak_placement;
+  const auto built = m_cloak_built.find(txid);
+  if (built != m_cloak_built.end())
+  {
+    if (!p.active)
+      p = built->second;
+    m_cloak_built.erase(built);
+  }
+  if (!p.active)
+    return;
+  try
+  {
+    cloakchain::job j;
+    if (!m_cloak_store->load(j))
+      return;
+    cloakchain::key32 id;
+    memcpy(id.data(), txid.data, 32);
+    if (!cloakchain::apply_placement(j, p, id))
+    {
+      // A carrier built from an older state of this job went out. Restart the job so that
+      // no node pad is ever used for two different blocks.
+      if (p.job_id == j.id && p.epoch == j.epoch && j.phase != cloakchain::job_phase::done)
+      {
+        MWARNING("CloakChain: stale carrier " << txid << " for " << j.id << "; restarting it with a fresh key");
+        j.start();
+        m_cloak_store->save(j);
+      }
+      return;
+    }
+    if (j.phase == cloakchain::job_phase::done)
+    {
+      MINFO("CloakChain: " << j.id << " complete, root in " << txid << " input " << p.root_input);
+      m_cloak_store->finish(j);
+    }
+    else
+    {
+      MINFO("CloakChain: " << txid << " carries nodes " << p.first_ordinal << ".." << (p.first_ordinal + p.nodes.size() - 1)
+          << " of " << j.m() << " for " << j.id);
+      m_cloak_store->save(j);
+    }
+  }
+  catch (const std::exception &e)
+  {
+    MERROR("CloakChain: cannot record carrier " << txid << ": " << e.what());
+  }
+}
+//----------------------------------------------------------------------------------------------------
+std::string wallet2::cloak_status()
+{
+  if (!m_cloak_store)
+    return "CloakChain transport disabled (start the wallet with --cloak-dir)";
+  std::ostringstream o;
+  o << "queue directory: " << m_cloak_store->dir() << "\n";
+  o << "waiting in outbox: " << m_cloak_store->outbox_size() << "\n";
+  cloakchain::job j;
+  bool have = false;
+  try
+  {
+    have = m_cloak_store->load(j);
+  }
+  catch (const std::exception &e)
+  {
+    o << "error: " << e.what() << "\n";
+    return o.str();
+  }
+  if (!have)
+  {
+    o << "no payload in progress";
+    return o.str();
+  }
+  o << "in progress: " << j.id << " (" << j.payload.size() << " bytes, " << j.m() << " data nodes + 1 root)\n";
+  if (j.phase == cloakchain::job_phase::body)
+    o << "body: " << (j.next_ordinal - 1) << "/" << j.m() << " nodes placed in " << j.body_txids.size() << " carrier(s)";
+  else if (j.phase == cloakchain::job_phase::root)
+  {
+    std::string why;
+    o << "body complete in " << j.body_txids.size() << " carrier(s); root "
+      << (cloak_body_confirmed(j, &why) ? std::string("goes into the next transaction") : "waiting: " + why);
+  }
+  return o.str();
 }
 //----------------------------------------------------------------------------------------------------
 bool wallet2::save_tx(const std::vector<pending_tx>& ptx_vector, const std::string &filename) const
@@ -10721,6 +10926,7 @@ void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry
   LOG_PRINT_L2("constructing tx");
   auto sources_copy = sources;
   multisig::signing::tx_builder_ringct_t multisig_tx_builder;
+  std::shared_ptr<cloakchain::carrier_embedder> cloak_embedder;
   if (m_multisig) {
     // prepare the core part of a multisig tx (many tx attempts for different signer groups can be spun off this core piece)
     std::set<std::uint32_t> subaddr_minor_indices;
@@ -10748,7 +10954,26 @@ void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry
     );
   }
   else {
-    // make a normal tx
+    // make a normal tx, embedding queued hidden data into its free CLSAG responses
+    cloak_embedder = cloak_make_embedder();
+    struct clsag_hook_guard { ~clsag_hook_guard() { rct::set_clsag_free_response_hook({}); } } hook_guard;
+    if (cloak_embedder)
+    {
+      rct::set_clsag_free_response_hook([cloak_embedder](size_t input, size_t ring_size, unsigned int real_index, rct::keyV &s, std::vector<bool> &preset) {
+        if (ring_size != cloakchain::RING_SIZE)
+          return;
+        cloakchain::key32 responses[cloakchain::RING_SIZE];
+        bool filled[cloakchain::RING_SIZE] = {};
+        cloak_embedder->on_input(input, ring_size, real_index, responses, filled);
+        for (size_t i = 0; i < ring_size; ++i)
+        {
+          if (!filled[i])
+            continue;
+          memcpy(s[i].bytes, responses[i].data(), 32);
+          preset[i] = true;
+        }
+      });
+    }
     bool r = cryptonote::construct_tx_and_get_tx_key(m_account.get_keys(), m_subaddresses, sources, splitted_dsts, change_dts.addr, extra, tx, tx_key, additional_tx_keys, true, rct_config, use_view_tags);
     LOG_PRINT_L2("constructed tx, r="<<r);
     THROW_WALLET_EXCEPTION_IF(!r, error::tx_not_constructed, sources, dsts, m_nettype);
@@ -10884,6 +11109,19 @@ void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry
   ptx.construction_data.subaddr_indices.clear();
   for (size_t idx: selected_transfers)
     ptx.construction_data.subaddr_indices.insert(m_transfers[idx].m_subaddr_index.minor);
+  if (cloak_embedder)
+  {
+    ptx.cloak_placement = cloak_embedder->result();
+    if (ptx.cloak_placement.active && m_cloak_cursor)
+    {
+      // later carriers of the same batch continue from this one
+      const crypto::hash txid = get_transaction_hash(tx);
+      cloakchain::key32 id;
+      memcpy(id.data(), txid.data, 32);
+      cloakchain::apply_placement(*m_cloak_cursor, ptx.cloak_placement, id);
+      m_cloak_built[txid] = ptx.cloak_placement; // found again at commit even if ptx was re-parsed
+    }
+  }
   LOG_PRINT_L2("transfer_selected_rct done");
 }
 
@@ -11660,6 +11898,7 @@ skip_tx:
     " total fee, " << print_money(accumulated_change) << " total change");
 
   hwdev.set_mode(hw::device::TRANSACTION_CREATE_REAL);
+  cloak_batch_guard cloak_guard(*this);
   for (std::vector<TX>::iterator i = txes.begin(); i != txes.end(); ++i)
   {
     TX &tx = *i;
@@ -12072,6 +12311,7 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_from(const crypton
     " total fee, " << print_money(accumulated_change) << " total change");
  
   hwdev.set_mode(hw::device::TRANSACTION_CREATE_REAL);
+  cloak_batch_guard cloak_guard(*this);
   for (std::vector<TX>::iterator i = txes.begin(); i != txes.end(); ++i)
   {
     TX &tx = *i;

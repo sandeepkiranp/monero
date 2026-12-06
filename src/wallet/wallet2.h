@@ -31,6 +31,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <unordered_set>
 
 #include <boost/program_options/options_description.hpp>
@@ -69,6 +70,7 @@
 #include "fee_algorithm.h"
 #include "wallet2_basic/wallet2_types.h"
 #include "mnemonics/polyseed/polyseed.hpp"
+#include "cloakchain/datahide_job.h"
 
 #undef MONERO_DEFAULT_LOG_CATEGORY
 #define MONERO_DEFAULT_LOG_CATEGORY "wallet.wallet2"
@@ -446,6 +448,10 @@ private:
       crypto::secret_key multisig_tx_key_entropy;
 
       tx_construction_data construction_data;
+
+      // CloakChain: the hidden data this transaction carries (not serialized; only
+      // transactions built and committed by this wallet carry any).
+      cloakchain::placement cloak_placement;
 
       BEGIN_SERIALIZE_OBJECT()
         VERSION_FIELD(1)
@@ -967,6 +973,14 @@ private:
 
     void commit_tx(pending_tx& ptx_vector);
     void commit_tx(std::vector<pending_tx>& ptx_vector);
+
+    // CloakChain covert transport (DataHide, paper Appendix B). When enabled, queued hidden
+    // payloads in <dir>/outbox are embedded into the free CLSAG responses of the ordinary
+    // transactions this wallet sends; the root is released only after every body carrier
+    // has the given number of confirmations.
+    void cloak_enable(const std::string &dir, uint64_t confirmations);
+    bool cloak_enabled() const { return (bool)m_cloak_store; }
+    std::string cloak_status();
     bool save_tx(const std::vector<pending_tx>& ptx_vector, const std::string &filename) const;
     std::string dump_tx_to_str(const std::vector<pending_tx> &ptx_vector) const;
     std::string save_multisig_tx(multisig_tx_set txs);
@@ -1805,6 +1819,25 @@ private:
     bool m_ignore_fractional_outputs;
     uint64_t m_ignore_outputs_above;
     uint64_t m_ignore_outputs_below;
+
+    // CloakChain covert transport
+    struct cloak_batch_guard
+    {
+      wallet2 &w;
+      explicit cloak_batch_guard(wallet2 &wallet): w(wallet) { w.cloak_begin_batch(); }
+      ~cloak_batch_guard() { w.cloak_end_batch(); }
+    };
+    void cloak_begin_batch();
+    void cloak_end_batch();
+    std::shared_ptr<cloakchain::carrier_embedder> cloak_make_embedder();
+    bool cloak_body_confirmed(const cloakchain::job &j, std::string *why = nullptr) const;
+    bool cloak_body_failed(const cloakchain::job &j) const;
+    void cloak_on_commit(const pending_tx &ptx, const crypto::hash &txid);
+    std::unique_ptr<cloakchain::job_store> m_cloak_store;
+    uint64_t m_cloak_confirmations = 10;
+    bool m_cloak_batch_active = false;
+    std::optional<cloakchain::job> m_cloak_cursor;
+    std::unordered_map<crypto::hash, cloakchain::placement> m_cloak_built; // carriers built, not yet committed
     bool m_track_uses;
     bool m_is_background_wallet;
     BackgroundSyncType m_background_sync_type;

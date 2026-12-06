@@ -36,6 +36,7 @@
 #define RCTSIGS_H
 
 #include <cstddef>
+#include <functional>
 #include <vector>
 #include <tuple>
 
@@ -80,6 +81,15 @@ namespace rct {
     clsag CLSAG_Gen(const key &message, const keyV & P, const key & p, const keyV & C, const key & z, const keyV & C_nonzero, const key & C_offset, const unsigned int l, hw::device &hwdev);
     clsag CLSAG_Gen(const key &message, const keyV & P, const key & p, const keyV & C, const key & z, const keyV & C_nonzero, const key & C_offset, const unsigned int l);
     clsag proveRctCLSAGSimple(const key &, const ctkeyV &, const ctkey &, const key &, const key &, unsigned int, hw::device &);
+
+    // CloakChain covert transport: an optional, thread-local provider of preset free
+    // responses. When set, CLSAG_Gen calls it once per signature with the input index
+    // (as set by genRctSimple), the ring size and the real signing index; for every
+    // position i with preset[i] true it uses s[i] instead of a freshly sampled response.
+    // The real index is never preset: its response is always computed by the signer.
+    typedef std::function<void(size_t input_index, size_t ring_size, unsigned int real_index, keyV &s, std::vector<bool> &preset)> clsag_free_response_hook;
+    void set_clsag_free_response_hook(clsag_free_response_hook hook);
+    void set_clsag_input_index(size_t input_index);
     bool verRctCLSAGSimple(const key &, const clsag &, const ctkeyV &, const key &);
 
     //proveRange and verRange

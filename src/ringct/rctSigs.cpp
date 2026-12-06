@@ -243,6 +243,19 @@ namespace rct {
     //   P[l] == p*G
     //   C[l] == z*G
     //   C[i] == C_nonzero[i] - C_offset (for hashing purposes) for all i
+    namespace {
+        thread_local clsag_free_response_hook tl_clsag_free_response_hook;
+        thread_local size_t tl_clsag_input_index = 0;
+    }
+
+    void set_clsag_free_response_hook(clsag_free_response_hook hook) {
+        tl_clsag_free_response_hook = std::move(hook);
+    }
+
+    void set_clsag_input_index(size_t input_index) {
+        tl_clsag_input_index = input_index;
+    }
+
     clsag CLSAG_Gen(const key &message, const keyV & P, const key & p, const keyV & C, const key & z, const keyV & C_nonzero, const key & C_offset, const unsigned int l, hw::device &hwdev) {
         clsag sig;
         size_t n = P.size(); // ring size
@@ -323,6 +336,19 @@ namespace rct {
 
         // Decoy indices
         sig.s = keyV(n);
+
+        // Preset free responses (CloakChain covert transport), if a hook is installed
+        keyV preset_s;
+        std::vector<bool> preset;
+        if (tl_clsag_free_response_hook) {
+            preset_s = keyV(n);
+            preset.assign(n, false);
+            tl_clsag_free_response_hook(tl_clsag_input_index, n, l, preset_s, preset);
+            CHECK_AND_ASSERT_THROW_MES(preset.size() == n && preset_s.size() == n, "Bad preset response vector size");
+            CHECK_AND_ASSERT_THROW_MES(!preset[l], "The signing response cannot be preset");
+            for (size_t k = 0; k < n; ++k)
+                CHECK_AND_ASSERT_THROW_MES(!preset[k] || sc_check(preset_s[k].bytes) == 0, "Preset response is not a canonical scalar");
+        }
         key c_new;
         key L;
         key R;
@@ -334,7 +360,7 @@ namespace rct {
         ge_p3 Hi_p3;
 
         while (i != l) {
-            sig.s[i] = skGen();
+            sig.s[i] = (!preset.empty() && preset[i]) ? preset_s[i] : skGen();
             sc_0(c_new.bytes);
             sc_mul(c_p.bytes,mu_P.bytes,c.bytes);
             sc_mul(c_c.bytes,mu_C.bytes,c.bytes);
@@ -1261,7 +1287,10 @@ namespace rct {
                 if (hwdev.get_mode() == hw::device::TRANSACTION_CREATE_FAKE)
                     rv.p.CLSAGs[i] = make_dummy_clsag(rv.mixRing[i].size());
                 else
+                {
+                    set_clsag_input_index(i);
                     rv.p.CLSAGs[i] = proveRctCLSAGSimple(full_message, rv.mixRing[i], inSk[i], a[i], pseudoOuts[i], index[i], hwdev);
+                }
             }
             else
             {

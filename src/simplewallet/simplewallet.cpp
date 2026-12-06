@@ -3468,6 +3468,9 @@ simple_wallet::simple_wallet()
   m_cmd_binder.set_handler("wallet_info",
                            boost::bind(&simple_wallet::on_command, this, &simple_wallet::wallet_info, _1),
                            tr("Show the wallet's information."));
+  m_cmd_binder.set_handler("cloak_status",
+                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::cloak_status, _1),
+                           tr("Show the CloakChain covert-transport queue (hidden payloads riding on outgoing transactions)."));
   m_cmd_binder.set_handler("sign",
                            boost::bind(&simple_wallet::on_command, this, &simple_wallet::sign, _1),
                            tr(USAGE_SIGN),
@@ -10126,6 +10129,12 @@ bool simple_wallet::status(const std::vector<std::string> &args)
   {
     fail_msg_writer() << "Refreshed " << local_height << "/?, daemon connection error";
   }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::cloak_status(const std::vector<std::string> &args)
+{
+  message_writer() << m_wallet->cloak_status();
   return true;
 }
 //----------------------------------------------------------------------------------------------------

@@ -51,6 +51,7 @@ target_link_libraries(wallet
   PUBLIC
     rpc_base
     multisig
+    cloakchain
     common
     cryptonote_core
     mnemonics
