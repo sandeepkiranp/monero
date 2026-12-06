@@ -31,6 +31,11 @@
 //   cloakchain-scan keygen [--seed <hex>]
 //       Prints a hidden receiving key pair ("y <hex>" and "Y <hex>").
 //
+//   cloakchain-scan bench [--n <count>]
+//       Times the per-candidate work in isolation: the receiver's check of a
+//       candidate that is not addressed to it (the common case), the sender's root,
+//       node and lift costs.
+//
 //   cloakchain-scan scan --daemon-address <host:port> --key-file <file> --out <dir>
 //                        [--from-height <h>] [--to-height <h>] [--payload-len <bytes>]
 //                        [--candidates]
@@ -50,6 +55,7 @@
 #include "storages/http_abstract_invoke.h"
 #include "string_tools.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -191,6 +197,81 @@ namespace
     return 0;
   }
 
+  double ms_since(std::chrono::steady_clock::time_point t0, size_t n)
+  {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (double)n;
+  }
+
+  int cmd_bench(int argc, char **argv)
+  {
+    size_t n = 20000;
+    for (int i = 2; i < argc; ++i)
+    {
+      const std::string a = argv[i];
+      if (a == "--n") n = std::stoull(arg_value(i, argc, argv));
+      else throw std::runtime_error("unknown option " + a);
+    }
+    receive_keys keys = keygen_random();
+
+    // receiver: candidates that are not roots for this key (random blocks, as honest
+    // cover traffic looks), each rejected by DataRecover's root check
+    std::vector<block_t> blocks(n);
+    for (block_t &b : blocks)
+      random_bytes(b.data(), b.size());
+    size_t accepted = 0;
+    manifest mf;
+    auto t0 = std::chrono::steady_clock::now();
+    for (const block_t &b : blocks)
+      accepted += open_root(b, keys.y, keys.Y, mf) ? 1 : 0;
+    const double check_ms = ms_since(t0, n);
+
+    // receiver: a genuine root
+    rho_t rho;
+    random_bytes(rho.data(), rho.size());
+    manifest real;
+    random_bytes(real.K.data(), 32);
+    random_bytes(real.head.txid.data(), 32);
+    real.len = 918;
+    real.m = node_count(real.len);
+    const size_t n_root = std::max<size_t>(1, n / 20);
+    std::vector<block_t> roots;
+    t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < n_root; ++i)
+      roots.push_back(make_root(rho, keys.Y, real));
+    const double make_root_ms = ms_since(t0, n_root);
+    t0 = std::chrono::steady_clock::now();
+    for (const block_t &b : roots)
+      if (!open_root(b, keys.y, keys.Y, mf))
+        throw std::runtime_error("bench: genuine root rejected");
+    const double open_root_ms = ms_since(t0, n_root);
+
+    // sender: one data node, and lifting one block into eight responses
+    uint8_t data[NODE_DATA_BYTES];
+    random_bytes(data, sizeof(data));
+    node_ptr prev;
+    prev.mode = ptr_mode::relative;
+    t0 = std::chrono::steady_clock::now();
+    block_t node{};
+    for (size_t i = 0; i < n; ++i)
+      node = make_node(real.K, (uint16_t)(1 + i % 1000), prev, data, NODE_DATA_BYTES);
+    const double node_ms = ms_since(t0, n);
+    key32 responses[RING_SIZE];
+    bool preset[RING_SIZE];
+    t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < n; ++i)
+      lift_block(node, i & 1, responses, preset);
+    const double lift_ms = ms_since(t0, n);
+
+    std::cout << "candidate check (not addressed to us): " << check_ms << " ms per candidate (n=" << n
+              << ", false accepts=" << accepted << ")\n"
+              << "genuine root: build " << make_root_ms << " ms, open " << open_root_ms << " ms (n=" << n_root << ")\n"
+              << "data node: build " << node_ms << " ms; lift into 8 responses: " << lift_ms << " ms (n=" << n << ")\n"
+              << "sender cost for a 918-byte payload (5 nodes + 1 root, lifts included): "
+              << (5 * (node_ms + lift_ms) + make_root_ms + lift_ms) << " ms" << std::endl;
+    wipe(keys.y.data(), 32);
+    return 0;
+  }
+
   int cmd_scan(int argc, char **argv)
   {
     std::string daemon_address = "127.0.0.1:38081", key_file, out_dir;
@@ -303,7 +384,10 @@ int main(int argc, char **argv)
       return cmd_keygen(argc, argv);
     if (cmd == "scan")
       return cmd_scan(argc, argv);
+    if (cmd == "bench")
+      return cmd_bench(argc, argv);
     std::cerr << "usage: cloakchain-scan keygen [--seed <hex>]\n"
+                 "       cloakchain-scan bench [--n <count>]\n"
                  "       cloakchain-scan scan --daemon-address <host:port> --key-file <file> --out <dir>\n"
                  "                            [--from-height <h>] [--to-height <h>] [--payload-len <bytes>] [--candidates]\n";
     return 1;
